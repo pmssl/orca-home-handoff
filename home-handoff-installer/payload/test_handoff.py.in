@@ -14,6 +14,9 @@ class TransferTest(TestCase):
         self.local = h.LIMIT
         self.made = self.sent = 0
         self.run = "run_test"
+        self.tasks = []
+        self.updates = []
+        self.native = False
         self.events = []
         self.inbox = []
         self.prompts = []
@@ -32,6 +35,30 @@ class TransferTest(TestCase):
         self.enterContext(patch.object(h, "cli", self.fake))
 
     def fake(self, *args, content=None):
+        if args[:2] == ("orchestration", "task-list"):
+            self.assertEqual(args[2:], ("--run", self.run, "--full"))
+            return dict(tasks=deepcopy(self.tasks))
+        if args[:2] == ("orchestration", "task-create"):
+            self.assertEqual(args[3], self.run)
+            key = f"task_{len(self.tasks)}"
+            row = dict(id=key, status="ready", run_id=self.run, task_title=args[5], spec=args[7])
+            self.tasks.append(row)
+            if self.failure == "create-timeout":
+                raise TimeoutError()
+            if self.failure == "not-active":
+                row.update(status="completed")
+            return dict(taskId=key, status="ready")
+        if args[:2] == ("orchestration", "task-update"):
+            self.assertEqual(args[3], self.run)
+            row = next(r for r in self.tasks if r["id"] == args[5])
+            self.assertEqual(row["status"], "ready")
+            if self.failure == "update-refused":
+                raise ValueError("update refused")
+            row.update(status=args[7])
+            self.updates.append(args[5])
+            if self.failure == "update-timeout":
+                raise TimeoutError()
+            return dict(taskId=args[5], status=args[7])
         if args[:2] == ("orchestration", "run-current"):
             return dict(runId=self.run)
         if args[:2] == ("orchestration", "run-create"):
@@ -71,6 +98,11 @@ class TransferTest(TestCase):
             return {}
         if args == ("bot", "new-chat"):
             self.made += 1
+            if self.native:
+                active = any(r.get("run_id") == self.run and r["status"] == "ready" for r in self.tasks)
+                if not active:
+                    self.inbox.clear()
+                    self.prompts.clear()
             if self.failure == "timeout":
                 raise TimeoutError()
             self.rows[-1].update(home=False, closed=True)
@@ -278,7 +310,7 @@ class TransferTest(TestCase):
                            to_handle=dest, thread_id=f"side-chat-handover:{dest}:old",
                            created_at="2026-12-31T03:58:19Z",
                            payload=json.dumps(dict(sideChatHandover="old", botId=h.BOT_ID,
-                                                   reason="replaced", runIds=[self.run])))]
+                                                   reason="replaced", runIds=[self.run or "run_passive"])))]
         self.prompts = ["──── From: ORCA:SIDE-CHAT (orca:side-chat) (status) ────\nSubject: " +
                         h.MIGRATION + "\nYour previous Home Chat (chat:old) was replaced."]
         if interrupt:
@@ -365,6 +397,97 @@ class TransferTest(TestCase):
                 with self.assertRaises(ValueError):
                     h.receive(self.item, automatic=True)
         self.assertEqual(h.state(self.item)["phase"], 0)
+
+
+    def test_empty_run_wakes_without_owner_or_worker(self):
+        self.run = None
+        self.native = True
+        self.prepare_auto()
+        self.assertEqual(len(self.tasks), 1)
+        self.assertEqual(self.tasks[0]["status"], "ready")
+        self.assertEqual(h.receive(self.item, automatic=True)["ownerMessagesBeforeTake"], 0)
+        self.assertEqual(self.tasks[0]["status"], "ready")
+        self.assertEqual(h.receive(self.item, True)["phase"], 2)
+        self.assertEqual(self.tasks[0]["status"], "completed")
+        self.assertEqual(self.updates, ["task_0"])
+        self.assertEqual((self.made, self.sent), (1, 0))
+
+    def test_finished_run_wakes_and_only_own_task_settles(self):
+        prior = dict(id="task_other", status="completed", run_id=self.run, spec="other")
+        self.tasks.append(deepcopy(prior))
+        self.native = True
+        self.prepare_auto()
+        h.receive(self.item, automatic=True)
+        h.receive(self.item, True)
+        self.assertEqual(self.updates, ["task_1"])
+        self.assertEqual(self.tasks[0], prior)
+
+    def test_wrong_receipt_run(self):
+        self.prepare_auto()
+        data = json.loads(self.inbox[0]["payload"])
+        for bad in [[], ["wrong"], self.run, None]:
+            self.inbox[0]["payload"] = json.dumps(dict(data, runIds=bad))
+            with self.assertRaises(ValueError):
+                h.receive(self.item, automatic=True)
+        self.assertEqual(self.updates, [])
+
+    def test_task_tampering(self):
+        self.prepare_auto()
+        for key in ("run_id", "spec", "id", "task_title", "status"):
+            with patch.dict(self.tasks[0], {key:"other"}), self.assertRaises(ValueError):
+                h.receive(self.item, automatic=True)
+        self.assertEqual(self.updates, [])
+
+    def test_lost_create_reply_no_duplicate(self):
+        self.failure = "create-timeout"
+        h.transfer(self.item)
+        self.assertEqual((len(self.tasks), self.made), (1, 1))
+
+    def test_wrong_status_refuses_switch(self):
+        self.failure = "not-active"
+        with self.assertRaises(ValueError):
+            h.transfer(self.item)
+        self.assertEqual(self.made, 0)
+
+    def test_failed_save_releases_only_new_task(self):
+        self.failure = "truncated"
+        with self.assertRaises(ValueError):
+            h.transfer(self.item)
+        self.assertEqual((self.tasks[0]["status"], self.made), ("failed", 0))
+
+    def test_lost_confirm_reply_is_reconciled(self):
+        self.prepare_auto()
+        h.receive(self.item, automatic=True)
+        self.failure = "update-timeout"
+        h.receive(self.item, True)
+        self.assertEqual(h.finish(self.item)["status"], "completed")
+        self.assertEqual(self.updates, ["task_0"])
+
+    def test_failed_close_can_only_be_repaired_by_receiver(self):
+        self.prepare_auto()
+        h.receive(self.item, automatic=True)
+        self.failure = "update-refused"
+        with self.assertRaises(ValueError):
+            h.receive(self.item, True)
+        self.assertEqual(h.state(self.item)["phase"], 2)
+        self.failure = ""
+        self.tid = "wrong"
+        with self.assertRaises(ValueError):
+            h.finish(self.item)
+        self.tid = "two"
+        h.finish(self.item)
+        self.assertEqual(self.updates, ["task_0"])
+
+    def test_previous_request_without_task_is_supported(self):
+        self.prepare_auto()
+        baseline = h.state(self.item)
+        baseline.pop("checkTask")
+        self.item["description"] = h.MARK + json.dumps(baseline) + h.END
+        self.events[-1]["data"]["fields"]["description"]["to"] = self.item["description"]
+        self.tasks.clear()
+        h.receive(self.item, automatic=True)
+        self.assertEqual(h.receive(self.item, True)["phase"], 2)
+        self.assertEqual(self.updates, [])
 
 
 class CountTest(TestCase):

@@ -219,7 +219,7 @@ def pending():
     return dict(home=target, pending=found)
 
 
-def migration(source, target, bot_id, written_ms):
+def migration(source, target, bot_id, written_ms, run=None):
     """The inbox is authoritative. A quoted notification in a prompt is insufficient."""
     destination = "orca_session_id:" + target
     inbox = cli("orchestration", "inbox", "--terminal", destination, "--limit", "50", "--full")
@@ -233,6 +233,8 @@ def migration(source, target, bot_id, written_ms):
         if isinstance(data, str):
             data = json.loads(data)
         if (data.get("sideChatHandover"), data.get("botId"), data.get("reason")) != (source, bot_id, "replaced"):
+            continue
+        if run is not None and (not isinstance(data.get("runIds"), list) or run not in data["runIds"]):
             continue
         created = datetime.fromisoformat(message["created_at"].replace("Z", "+00:00"))
         # Orca timestamps in the inbox have seconds precision, item events use milliseconds.
@@ -264,8 +266,11 @@ def verify(item):
             and event["actor"].get("chatId") == source and event["actor"].get("botId") == record["bot"]
             and event["data"]["fields"]["description"]["to"] == item["description"],
             "预存请求并非紧邻的源主聊在此版本写入。")
-    receipt = migration(source, target, record["bot"], event["at"])
+    run = record["run"] if "checkTask" in record else None
+    receipt = migration(source, target, record["bot"], event["at"], run)
     require(receipt, "未查到同一 bot、原主聊和新主聊的原生替换凭据。")
+    if run is not None:
+        check_task(item, record, {"ready"})
     transcript = cli("agent", "read", target, "--limit", "100")
     # Orca sets limited even for shortened tool entries. Require the real initial
     # migration at the head and the same input still current, not an arbitrary tail.
@@ -281,7 +286,7 @@ def verify(item):
 
 
 def bound_run():
-    # A Run is a passive Orca mailbox. Never rebind or change a user's existing Run.
+    # Reuse the bound Run without touching other tasks. Empty Runs are retired silently.
     current = cli("orchestration", "run-current") or {}
     if current.get("runId"):
         return current["runId"]
@@ -291,6 +296,68 @@ def bound_run():
     current = cli("orchestration", "run-current")
     require(current and current.get("runId"), "无法核实主聊的运行邮箱。")
     return current["runId"]
+
+
+def check_spec(item, record):
+    return (f"核验主聊交接 · 事项 {item['number']}",
+            f"由新主人主聊核实事项 {item['number']} 的来源、授权和现场，确认接手后完成。"
+            f"无需派发。 home-handoff/{item['owner']['botId']}/{item['uid']}/{record['source']}/{record['thread']}")
+
+
+def task_rows(run):
+    return cli("orchestration", "task-list", "--run", run, "--full")["tasks"]
+
+
+def check_task(item, record, allowed):
+    run, key = record["run"], record["checkTask"]
+    title, spec = check_spec(item, record)
+    rows = [r for r in task_rows(run) if r.get("id") == key]
+    require(len(rows) == 1 and rows[0].get("run_id") == run
+            and rows[0].get("task_title") == title and rows[0].get("spec") == spec
+            and rows[0].get("status") in allowed, "交接核验任务身份或状态不符，停止并核查。")
+    return rows[0]["status"]
+
+
+def prepare_task(item, record):
+    run = record["run"]
+    title, spec = check_spec(item, record)
+    require(not any(r.get("spec") == spec for r in task_rows(run)),
+            "已有此次交接核验任务，须先核实上次结果。")
+    # One mutation only. If its acknowledgement is lost, reconcile by the exact spec.
+    try:
+        key = cli("orchestration", "task-create", "--run", run, "--task-title", title,
+                  "--spec", spec)["taskId"]
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        matches = [r["id"] for r in task_rows(run) if r.get("spec") == spec]
+        require(len(matches) == 1, "无法确认核验任务创建结果，不换聊，请检查运行记录。")
+        key = matches[0]
+    require(isinstance(key, str) and key.startswith("task_"), "核验任务编号不可用，未换聊。")
+    record["checkTask"] = key
+    check_task(item, record, {"ready"})
+
+
+def settle_task(item, record, aborted=False):
+    status = "failed" if aborted else "completed"
+    if check_task(item, record, {"ready", status}) == status:
+        return
+    result = "换聊前核验失败，未执行换聊。" if aborted else "新主聊已核实现场并确认接手。"
+    try:
+        cli("orchestration", "task-update", "--run", record["run"], "--id", record["checkTask"],
+            "--status", status, "--result", result)
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        if check_task(item, record, {"ready", status}) != status:
+            raise
+    check_task(item, record, {status})
+
+
+def finish(item):
+    record = state(item)
+    require(record and record.get("phase") == 2 and record.get("item") == item["uid"]
+            and record.get("bot") == item["owner"]["botId"] and record.get("receiver") == thread()
+            and record.get("target") == owner(chats()) and "checkTask" in record,
+            "仅已确认的接手会话可单独收尾。")
+    settle_task(item, record)
+    return dict(checkTask=record["checkTask"], status="completed")
 
 
 def transfer(item, test=False):
@@ -312,15 +379,23 @@ def transfer(item, test=False):
     info = dict(source=source, thread=thread(), calls=n, previous=fingerprint(rows),
                 test=test, item=item["uid"], intent=INTENT, bot=item["owner"]["botId"],
                 beforeVersion=item["version"], run=bound_run())
-    saved = save(item, info, 0)
-    current = chats()
-    require(owner(current) == source and fingerprint(current) == info["previous"]
-            and saved["version"] == info["beforeVersion"] + 1, "主聊或事项已改变，停止切换。")
+    prepare_task(item, info)
+    try:
+        saved = save(item, info, 0)
+        current = chats()
+        require(owner(current) == source and fingerprint(current) == info["previous"]
+                and saved["version"] == info["beforeVersion"] + 1
+                and cli("orchestration", "run-current").get("runId") == info["run"],
+                "主聊、运行或事项已改变，停止切换。")
+        check_task(item, info, {"ready"})
+    except Exception:
+        settle_task(item, info, aborted=True)
+        raise
     # Everything the receiver needs is now persisted. Orca can stop this process here.
     cli("bot", "new-chat")  # Deliberately single-shot, even on a timeout.
     target = check_target(chats(), info, here=False)
     print(json.dumps(dict(created=target, source=source, observed=n)), flush=True)
-    receipt = migration(source, target, info["bot"], saved["updatedAt"])
+    receipt = migration(source, target, info["bot"], saved["updatedAt"], info["run"])
     if receipt:
         return dict(created=target, item=item["number"], receipt=receipt, verified=False)
     latest = show(item["number"])
@@ -356,13 +431,17 @@ def receive(item, confirm=False, resume_version=None, automatic=False):
             require(proof["target"] == target, "自动接手目标改变。")
             record.update(proof)
         record.update(target=target, receiver=thread())
+    if "checkTask" in record:
+        check_task(item, record, {"ready"})
     saved = save(item, record, 2 if confirm else 1, resume_version)
+    if confirm and "checkTask" in record:
+        finish(saved)
     return state(saved)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["check", "pending", "verify", "switch", "take", "confirm", "status"])
+    parser.add_argument("action", choices=["check", "pending", "verify", "switch", "take", "confirm", "status", "finish"])
     parser.add_argument("number", nargs="?", type=int)
     parser.add_argument("--owner-test", action="store_true")
     parser.add_argument("--automatic", action="store_true", help="仅限预存交接与原生迁移通知匹配")
@@ -384,6 +463,8 @@ def main():
         return dict(status=item["status"], transfer=state(item))
     if args.action == "verify":
         return verify(item)
+    if args.action == "finish":
+        return finish(item)
     if args.action == "switch":
         return transfer(item, args.owner_test)
     return receive(item, args.action == "confirm", args.resume_version, args.automatic)

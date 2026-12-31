@@ -13,7 +13,8 @@ from uuid import UUID, uuid4
 from datetime import datetime, timezone
 import zipfile
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
+SELFTEST_COUNT = 56
 V1_FILES = ("SKILL.md", "handoff.py", "test_handoff.py")
 FILES = (*V1_FILES, "worker.py", "test_worker.py", "WORKER.md")
 STATE = "install.json"
@@ -202,7 +203,7 @@ def selftest(files):
         run = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-c", code],
                              cwd=root, capture_output=True, timeout=60)
         log = run.stderr.decode("utf-8", "replace")
-        require(run.returncode == 0 and "Ran 46 tests" in log and log.rstrip().endswith("OK"),
+        require(run.returncode == 0 and f"Ran {SELFTEST_COUNT} tests" in log and log.rstrip().endswith("OK"),
                 "离线自检未通过\n" + log[-1600:])
 
 
@@ -351,7 +352,7 @@ def main(argv=None):
         require(not (a.bot or a.home or a.here), "test 仅在隔离目录自检，无需目标")
         for n in ([a.threshold] if a.threshold is not None else [80, 60]):
             selftest(render(payload, str(uuid4()), n, b"\n")[1])
-            print(f"阈值 {n} · 46 项离线测试通过")
+            print(f"阈值 {n} · {SELFTEST_COUNT} 项离线测试通过")
         return
     homes = targets(a)
     jobs = [plan(d, a.action, a.threshold, payload) for d in homes]

@@ -118,13 +118,15 @@ class InstallTest(unittest.TestCase):
 
     def test_upgrade_new_release(self):
         self.install()
-        with patch.object(m,"VERSION","1.1.1"):
+        major, minor, patchlevel = m.VERSION.split(".")
+        new_version = f"{major}.{minor}.{int(patchlevel) + 1}"
+        with patch.object(m,"VERSION",new_version):
             job = m.plan(self.a, "upgrade", None, self.data)
             self.assertEqual(job[-1], "upgrade")
             m.commit([job])
-        self.assertEqual(m.snapshot(self.a)["meta"]["version"], "1.1.1")
+        self.assertEqual(m.snapshot(self.a)["meta"]["version"], new_version)
         self.cmd("install", "--here", ok=False)
-        self.assertEqual(m.snapshot(self.a)["meta"]["version"], "1.1.1")
+        self.assertEqual(m.snapshot(self.a)["meta"]["version"], new_version)
 
     def test_real_rendered_module(self):
         self.install()
