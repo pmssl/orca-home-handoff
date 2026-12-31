@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+dist/
+.venv/
+.home-handoff-backups/
+.home-handoff.lock
+bot.json
+SOUL.md
+MEMORY.md
