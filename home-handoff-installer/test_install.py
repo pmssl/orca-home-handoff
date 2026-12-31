@@ -99,15 +99,32 @@ class InstallTest(unittest.TestCase):
         self.cmd("uninstall", *keys)
         self.assertEqual((self.b/"SOUL.md").read_bytes(), b"# local\n")
 
+    def test_upgrade_from_original_three_files(self):
+        uid = m.identity(self.a)[0]
+        with patch.object(m, "VERSION", "1.0.0"), patch.object(m, "FILES", m.V1_FILES):
+            m.commit([m.plan(self.a, "install", 60, self.data)])
+        old = m.snapshot(self.a)
+        self.assertNotIn("worker.py",old["old"])
+        out = json.loads(self.cmd("upgrade", "--here"))
+        self.assertEqual((out["action"], out["threshold"], out["version"]), ("upgrade", 60, m.VERSION))
+        self.assertEqual((Path(out["backup"])/"home-handoff"/"install.json").read_bytes(),
+                         old["old"]["install.json"])
+        self.assertEqual(m.snapshot(self.a)["meta"]["botId"], uid)
+        self.assertIn("到 60 次", (self.skill/"worker.py").read_text(encoding="utf-8"))
+        self.assertIn("50 次起", (self.skill/"WORKER.md").read_text(encoding="utf-8"))
+        self.assertEqual(self.install()["action"], "unchanged")
+        self.cmd("uninstall", "--here")
+        self.assertEqual((self.a/"SOUL.md").read_bytes(), self.orig)
+
     def test_upgrade_new_release(self):
         self.install()
-        with patch.object(m,"VERSION","1.0.1"):
+        with patch.object(m,"VERSION","1.1.1"):
             job = m.plan(self.a, "upgrade", None, self.data)
             self.assertEqual(job[-1], "upgrade")
             m.commit([job])
-        self.assertEqual(m.snapshot(self.a)["meta"]["version"], "1.0.1")
+        self.assertEqual(m.snapshot(self.a)["meta"]["version"], "1.1.1")
         self.cmd("install", "--here", ok=False)
-        self.assertEqual(m.snapshot(self.a)["meta"]["version"], "1.0.1")
+        self.assertEqual(m.snapshot(self.a)["meta"]["version"], "1.1.1")
 
     def test_real_rendered_module(self):
         self.install()

@@ -1,7 +1,9 @@
 ---
 name: home-handoff
-description: 仅在本 Orca Codex bot 的主人 Home 按 __LIMIT__ 次调用规则交接，核验预存请求和原生迁移凭据后续接。适用于主聊换聊、接手和交接故障核查。
+description: 为本机 Orca Codex bot 的主人主聊和直接派出的子任务独立计数，核对主聊迁移凭据或子任务完成回执后自动续接。
 ---
+
+子任务派发及 ORCA-WORKER-REPORT-V1 回执按 [WORKER.md](WORKER.md) 核实，主聊迁移按下文处理。二者独立，不以子任务为主聊历史。
 
 # 主聊交接
 
@@ -31,4 +33,4 @@ description: 仅在本 Orca Codex bot 的主人 Home 按 __LIMIT__ 次调用规�
 
 ## 本地复查
 
-运行 `python -B skills/home-handoff/test_handoff.py -v`。模拟测试不会操作真实 Orca。规则由主聊在工作中执行，无后台调度。
+在 bot 主目录运行 `python -B -m unittest discover -s skills/home-handoff -p 'test_*.py' -v`，同时检查主聊和子任务。测试使用模拟 Orca，不会换聊或派发真实任务。主聊和每一段子任务各自检查计数，无后台调度。

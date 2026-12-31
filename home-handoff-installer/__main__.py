@@ -13,8 +13,9 @@ from uuid import UUID, uuid4
 from datetime import datetime, timezone
 import zipfile
 
-VERSION = "1.0.0"
-FILES = ("SKILL.md", "handoff.py", "test_handoff.py")
+VERSION = "1.1.0"
+V1_FILES = ("SKILL.md", "handoff.py", "test_handoff.py")
+FILES = (*V1_FILES, "worker.py", "test_worker.py", "WORKER.md")
 STATE = "install.json"
 BACKUPS = ".home-handoff-backups"
 LOCK = ".home-handoff.lock"
@@ -145,12 +146,15 @@ def snapshot(home):
     if entries:
         require((folder / STATE).is_file(),
                 f"{name} 已有非本安装包管理的 home-handoff，已保护原版")
-        require(entries == {*FILES, STATE}, f"{name} 技能文件有新增或缺失，保留现场")
-        old = {k: read(folder / k) for k in (*FILES, STATE)}
-        meta = load_json(old[STATE])
+        metadata = read(folder / STATE)
+        meta = load_json(metadata)
+        expected = V1_FILES if meta.get("version") == "1.0.0" else FILES
+        require(entries == {*expected, STATE}, f"{name} 技能文件有新增或缺失，保留现场")
+        old = {k: read(folder / k) for k in expected}
+        old[STATE] = metadata
         require(meta["schema"] == 1 and meta["botId"] == uid, "管理记录的 bot 身份或格式不匹配")
         threshold(meta["threshold"])
-        require(meta["files"] == {k: digest(old[k]) for k in FILES},
+        require(meta["files"] == {k: digest(old[k]) for k in expected},
                 f"{name} 的已安装技能有手工修改，停止覆盖")
         require(soul.count(START) == soul.count(END) == 1, "SOUL.md 管理标记缺失或重复")
         begin = soul.index(START)
@@ -190,14 +194,15 @@ def selftest(files):
     with tempfile.TemporaryDirectory(prefix="orca-handoff-") as tmp:
         root = Path(tmp) / "skills" / "home-handoff"
         root.mkdir(parents=True)
-        for k in ("handoff.py", "test_handoff.py"):
+        for k in ("handoff.py", "test_handoff.py", "worker.py", "test_worker.py"):
             (root / k).write_bytes(files[k])
-        code = ("import sys,runpy,os\nsys.path.insert(0,os.getcwd())\n"
-                "runpy.run_path('test_handoff.py',run_name='__main__')")
+        code = ("import sys,unittest,os\nsys.path.insert(0,os.getcwd())\n"
+                "suite=unittest.defaultTestLoader.discover(os.getcwd())\n"
+                "result=unittest.TextTestRunner().run(suite)\nsys.exit(not result.wasSuccessful())")
         run = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-c", code],
                              cwd=root, capture_output=True, timeout=60)
         log = run.stderr.decode("utf-8", "replace")
-        require(run.returncode == 0 and "Ran 23 tests" in log and log.rstrip().endswith("OK"),
+        require(run.returncode == 0 and "Ran 46 tests" in log and log.rstrip().endswith("OK"),
                 "离线自检未通过\n" + log[-1600:])
 
 
@@ -326,7 +331,7 @@ def commit(jobs):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Orca Codex 主聊自动续接 · 本地安装器")
+    parser = argparse.ArgumentParser(description="Orca Codex 主聊和子任务自动续接 · 本地安装器")
     parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument("action", choices=["install", "upgrade", "status", "uninstall", "test"])
     group = parser.add_mutually_exclusive_group()
@@ -346,7 +351,7 @@ def main(argv=None):
         require(not (a.bot or a.home or a.here), "test 仅在隔离目录自检，无需目标")
         for n in ([a.threshold] if a.threshold is not None else [80, 60]):
             selftest(render(payload, str(uuid4()), n, b"\n")[1])
-            print(f"阈值 {n} · 23 项离线测试通过")
+            print(f"阈值 {n} · 46 项离线测试通过")
         return
     homes = targets(a)
     jobs = [plan(d, a.action, a.threshold, payload) for d in homes]

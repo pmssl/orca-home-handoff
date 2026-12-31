@@ -26,10 +26,10 @@ def require(ok, problem):
         raise ValueError(problem)
 
 
-def cli(*args, content=None):
-    result = subprocess.run(["orca", *map(str, args), "--json"],
+def cli(*args, content=None, timeout=35):
+    result = subprocess.run([os.getenv("ORCA_CLI_COMMAND") or "orca", *map(str, args), "--json"],
                             input=content.encode("utf-8") if content is not None else None,
-                            capture_output=True, timeout=35)
+                            capture_output=True, timeout=timeout)
     if not result.stdout.strip():
         raise ValueError(result.stderr.decode("utf-8", "replace").strip()[:400] or "Orca 没有返回结果，先核实状态。")
     doc = json.loads(result.stdout)
@@ -73,14 +73,23 @@ def thread():
     return str(UUID(os.environ["CODEX_THREAD_ID"]))
 
 
-def count_log(path, tid):
+def count_log(path, tid, workspace=HOME, *, worker_markers=()):
     responses = set()
+    matched = not worker_markers
     with path.open(encoding="utf-8-sig") as f:
         first = json.loads(next(f))
         meta = first["payload"]
         require(first["type"] == "session_meta" and meta["id"] == tid
-                and Path(meta["cwd"]).resolve() == HOME, "会话身份或工作目录不匹配。")
+                and Path(meta["cwd"]).resolve() == workspace, "会话身份或工作目录不匹配。")
         for line in f:
+            if not matched and '"response_item"' in line and '"user"' in line:
+                entry = json.loads(line)
+                p = entry.get("payload", {})
+                if (entry.get("type") == "response_item" and p.get("type") == "message"
+                        and p.get("role") == "user"):
+                    prompt = "\n".join(c.get("text", "") for c in p.get("content", []) if isinstance(c, dict))
+                    if all(marker in prompt for marker in worker_markers):
+                        matched = True
             if '"token_usage_record"' not in line:
                 continue
             entry = json.loads(line)
@@ -88,18 +97,22 @@ def count_log(path, tid):
             if entry["type"] == "token_usage_record" and p.get("thread_id") == tid:
                 require(p.get("response_id"), "本会话存在缺失响应标识的计数记录。")
                 responses.add(p["response_id"])
+    require(matched, "当前 Codex 会话没有本次派发、任务及续接链的共同凭据。")
     return len(responses)
 
 
-def count():
-    tid = thread()
+def count_session(tid, workspace, *, worker_markers=()):
     roots = {Path.home()/".codex"}
     if os.getenv("CODEX_HOME"):
         roots.add(Path(os.environ["CODEX_HOME"]))
     logs = {p.resolve() for root in roots
             for p in (root/"sessions").glob(f"*/*/*/rollout-*-{tid}.jsonl")}
     require(len(logs) == 1, "当前会话日志缺失或不唯一，不能确定计数。")
-    return count_log(logs.pop(), tid)
+    return count_log(logs.pop(), tid, workspace, worker_markers=worker_markers)
+
+
+def count():
+    return count_session(thread(), HOME)
 
 
 def stage(n):

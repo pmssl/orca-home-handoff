@@ -9,8 +9,8 @@ ROOT = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("manager", ROOT / "__main__.py")
 manager = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(manager)
-MEMBERS = ("__main__.py", "README.md", "payload/SOUL.md.in", "payload/SKILL.md.in",
-           "payload/handoff.py.in", "payload/test_handoff.py.in")
+MEMBERS = ("__main__.py", "README.md", "payload/SOUL.md.in",
+           *("payload/" + name + ".in" for name in manager.FILES))
 
 
 def build(dest):
