@@ -17,10 +17,11 @@ PROGRESS = dict(done="已处理 1..37，文件 a 版本 1", next="继续 38..100
 
 class WorkerTest(TestCase):
     def setUp(self):
+        self.enterContext(patch.object(w.home, "bot_id", return_value=str(uuid4())))
         self.root = Path.cwd().resolve()
         self.ws = dict(id="folder:ABC", path=str(self.root), hostId="local")
-        self.item = dict(number=3, uid="uid", owner=dict(name="demo", botId=w.home.BOT_ID),
-                         assignee=dict(botId=w.home.BOT_ID), status="in_progress", chat=dict(kind="home", id="home"),
+        self.item = dict(number=3, uid="uid", owner=dict(name="demo", botId=w.home.bot_id()),
+                         assignee=dict(botId=w.home.bot_id()), status="in_progress", chat=dict(kind="home", id="home"),
                          title="读取数据", version=1, description="保持原样", question=None, links=[])
         self.tasks, self.sent, self.started, self.workers = [], [], [], {}
         self.tid, self.n, self.run = T1, w.home.LIMIT, "run_one"

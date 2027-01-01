@@ -2,6 +2,8 @@
 from copy import deepcopy
 from io import StringIO
 from types import SimpleNamespace
+from tempfile import TemporaryDirectory
+from uuid import uuid4
 from unittest import TestCase, main
 from unittest.mock import patch
 import json
@@ -22,10 +24,12 @@ class TransferTest(TestCase):
         self.prompts = []
         self.failure = ""
         self.rows = [dict(id="old", home=True, homeOf="owner", closed=False, self=True)]
-        self.identity = dict(id=h.BOT_ID, name="验收 bot", agent="codex")
+        h.bot_id.cache_clear()
+        self.addCleanup(h.bot_id.cache_clear)
+        self.identity = dict(id=str(uuid4()), name="验收 bot", agent="codex")
         self.active = [dict(self.identity, self=True)]
         self.enterContext(patch.object(h, "local_meta", lambda: self.identity))
-        who = dict(name=self.identity["name"], botId=h.BOT_ID)
+        who = dict(name=self.identity["name"], botId=self.identity["id"])
         self.item = dict(number=1, uid="test", description="已完成第一步，接续第二步", doneMeans="两步验证",
                          chat=dict(id="old", kind="home"), status="in_progress",
                          version=1, owner=who, assignee=who)
@@ -93,7 +97,7 @@ class TransferTest(TestCase):
                              description=content if self.failure != "truncated" else "truncated")
             self.item.update(lastEventId="e"+str(self.item["version"]), updatedAt=1798689498687)
             self.events.append(dict(id=self.item["lastEventId"], kind="edited", at=self.item["updatedAt"],
-                                    actor=dict(kind="bot", botId=h.BOT_ID, chatId=h.os.environ["ORCA_AGENT_SESSION_ID"]),
+                                    actor=dict(kind="bot", botId=h.bot_id(), chatId=h.os.environ["ORCA_AGENT_SESSION_ID"]),
                                     data=dict(fields=dict(description=dict(to=content)))))
             return {}
         if args == ("bot", "new-chat"):
@@ -112,7 +116,7 @@ class TransferTest(TestCase):
                 raise InterruptedError("old Home stopped after replacement")
             return {}
         if args[:2] == ("orchestration", "send"):
-            self.assertEqual(args[2:8], ("--to", "bot:"+h.BOT_ID, "--chat", "new", "--type", "handoff"))
+            self.assertEqual(args[2:8], ("--to", "bot:"+h.bot_id(), "--chat", "new", "--type", "handoff"))
             self.sent += 1
             if self.failure == "no-delivery":
                 raise ValueError("refused")
@@ -137,6 +141,19 @@ class TransferTest(TestCase):
         self.local = h.LIMIT+3
         self.assertEqual(h.transfer(self.item)["sent"], "new")
 
+    def test_identity_change_during_handoff(self):
+        self.assertEqual(h.bot_id(), self.identity["id"])
+        changed = str(uuid4())
+        self.identity["id"] = self.active[0]["id"] = changed
+        with self.assertRaises(ValueError):
+            h.transfer(self.item)
+        self.assertEqual(self.made, 0)
+
+    def test_invalid_bot_id(self):
+        for value in ("", None, 5, "invalid"):
+            with self.subTest(value=value), patch.dict(self.identity, id=value), self.assertRaises(ValueError):
+                h.bot_id()
+
     def test_bound_identity(self):
         self.assertEqual(h.validate_bot(), self.identity["name"])
         for meta in (self.identity, self.active[0]):
@@ -156,7 +173,7 @@ class TransferTest(TestCase):
     def test_wrong_record_even_on_fallback(self):
         h.transfer(self.item)
         self.enter_new()
-        self.item["description"] = self.item["description"].replace(h.BOT_ID, "wrong")
+        self.item["description"] = self.item["description"].replace(h.bot_id(), "wrong")
         self.assertEqual(h.pending()["pending"], [])
         with self.assertRaises(ValueError):
             h.receive(self.item)
@@ -229,7 +246,7 @@ class TransferTest(TestCase):
         self.item["chat"].update(kind="chat", wasHome=True)
         self.item.update(status="needs_you", version=self.item["version"]+1,
                          question=dict(text="未收到定向交接。" + h.PAUSE,
-                                       asked=dict(actor=dict(kind="bot", chatId="new", botId=h.BOT_ID))))
+                                       asked=dict(actor=dict(kind="bot", chatId="new", botId=self.identity["id"]))))
 
     def test_interruption_then_owner_resume(self):
         self.pause_after_interruption()
@@ -309,7 +326,7 @@ class TransferTest(TestCase):
         self.inbox = [dict(id="msg_test", type="status", from_handle="orca:side-chat",
                            to_handle=dest, thread_id=f"side-chat-handover:{dest}:old",
                            created_at="2026-12-31T03:58:19Z",
-                           payload=json.dumps(dict(sideChatHandover="old", botId=h.BOT_ID,
+                           payload=json.dumps(dict(sideChatHandover="old", botId=h.bot_id(),
                                                    reason="replaced", runIds=[self.run or "run_passive"])))]
         self.prompts = ["──── From: ORCA:SIDE-CHAT (orca:side-chat) (status) ────\nSubject: " +
                         h.MIGRATION + "\nYour previous Home Chat (chat:old) was replaced."]
@@ -488,6 +505,22 @@ class TransferTest(TestCase):
         h.receive(self.item, automatic=True)
         self.assertEqual(h.receive(self.item, True)["phase"], 2)
         self.assertEqual(self.updates, [])
+
+
+class SkillDirectoryTest(TestCase):
+    def test_uses_owning_bot_directory(self):
+        with TemporaryDirectory() as folder:
+            root = h.Path(folder).resolve()
+            script = root / "skills" / "home-handoff" / "handoff.py"
+            meta = dict(id=str(uuid4()), agent="codex", name="demo")
+            with patch.object(h, "HOME", root), patch.object(h, "__file__", str(script)):
+                with self.assertRaises(FileNotFoundError):
+                    h.local_meta()
+                (root / "bot.json").write_text(json.dumps(meta), encoding="utf-8-sig")
+                self.assertEqual(h.local_meta(), meta)
+                with patch.object(h, "__file__", str(root / "other" / "home-handoff" / "handoff.py")):
+                    with self.assertRaises(ValueError):
+                        h.local_meta()
 
 
 class CountTest(TestCase):

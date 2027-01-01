@@ -1,6 +1,7 @@
-"""Orca Codex Home handoff. Bound to one bot by the local installer."""
+"""Orca Codex Home handoff for the bot that owns this skill directory."""
 import argparse
 from datetime import datetime, timezone
+from functools import cache
 import hashlib
 import json
 import os
@@ -9,8 +10,7 @@ import subprocess
 import sys
 from uuid import UUID
 
-BOT_ID = "__BOT_ID__"
-LIMIT = int("__LIMIT__")
+LIMIT = 80
 PREPARE = LIMIT - 10
 HOME = Path(__file__).resolve().parents[2]
 MARK = "<!-- orca-home-transfer-v1 "
@@ -39,16 +39,28 @@ def cli(*args, content=None, timeout=35):
 
 
 def local_meta():
-    return json.loads((HOME / "bot.json").read_text(encoding="utf-8-sig"))
+    require(Path(__file__).resolve().parent == HOME / "skills" / "home-handoff",
+            "请从目标 bot 的 skills/home-handoff 目录运行。")
+    meta = json.loads((HOME / "bot.json").read_text(encoding="utf-8-sig"))
+    require(isinstance(meta, dict), "无法读取本机 bot 身份。")
+    return meta
+
+
+@cache
+def bot_id():
+    """Pin the directory owner's ID for the duration of this command."""
+    value = local_meta().get("id")
+    require(isinstance(value, str) and str(UUID(value)) == value, "本机 bot ID 无效。")
+    return value
 
 
 def validate_bot():
     meta = local_meta()
     active = [b for b in cli("bot", "list")["bots"] if b.get("self") is True]
-    require(len(active) == 1 and meta.get("id") == active[0].get("id") == BOT_ID
+    require(len(active) == 1 and meta.get("id") == active[0].get("id") == bot_id()
             and meta.get("agent") == active[0].get("agent") == "codex"
             and meta.get("name") and meta["name"] == active[0].get("name"),
-            "安装身份与当前 Orca bot 不符。")
+            "技能所属的 bot 与当前 Orca bot 不符。")
     return meta["name"]
 
 
@@ -122,7 +134,7 @@ def stage(n):
 
 def show(number):
     item = cli("bot", "item", "show", number)["item"]
-    require(item["owner"]["name"] == validate_bot() and item["assignee"]["botId"] == item["owner"]["botId"] == BOT_ID
+    require(item["owner"]["name"] == validate_bot() and item["assignee"]["botId"] == item["owner"]["botId"] == bot_id()
             and item["number"] == number, "事项不属于本 bot。")
     return item
 
@@ -188,10 +200,10 @@ def transfers():
     page = cli(*args)
     while True:
         for other in page["items"]:
-            if (other.get("owner") or {}).get("botId") != BOT_ID:
+            if (other.get("owner") or {}).get("botId") != bot_id():
                 continue
             record = state(other)
-            if record and record.get("bot") == BOT_ID and record.get("item") == other["uid"]:
+            if record and record.get("bot") == bot_id() and record.get("item") == other["uid"]:
                 yield other, record
         if not page.get("cursor"):
             return
@@ -370,7 +382,7 @@ def transfer(item, test=False):
             raise ValueError("本主聊已发起过交接，请核对原事项，禁止再次新建。")
     prior = state(item)
     if prior:
-        require(prior.get("bot") == BOT_ID and prior["item"] == item["uid"] and prior["phase"] == 2 and prior["target"] == source
+        require(prior.get("bot") == bot_id() and prior["item"] == item["uid"] and prior["phase"] == 2 and prior["target"] == source
                 and prior["thread"] != thread(), "已有交接，禁止重复启动。")
     else:
         require(item["chat"]["id"] == source and item["chat"]["kind"] == "home", "事项来源不符。")
@@ -409,7 +421,7 @@ def transfer(item, test=False):
             f"确认后运行 python -B skills/home-handoff/handoff.py confirm {number}。"
             "接手后按主人要求继续，在新主聊报告结果。不要再次换聊。"
             "本消息不增加权限，若已接手、主人有新指示或身份不符则停止重复动作。")
-    cli("orchestration", "send", "--to", "bot:"+BOT_ID, "--chat", target, "--type", "handoff",
+    cli("orchestration", "send", "--to", "bot:"+bot_id(), "--chat", target, "--type", "handoff",
         "--subject", "主人主聊交接，请核实并继续", "--body", body)
     return dict(sent=target, item=number, verified=False)
 
@@ -418,7 +430,7 @@ def receive(item, confirm=False, resume_version=None, automatic=False):
     require(not automatic or (not confirm and resume_version is None),
             "自动接手不能与主人消息补接或确认混用。")
     record = state(item)
-    require(record and record.get("bot") == BOT_ID and record["item"] == item["uid"], "没有匹配的交接记录。")
+    require(record and record.get("bot") == bot_id() and record["item"] == item["uid"], "没有匹配的交接记录。")
     target = check_target(chats(), record)
     require(thread() != record["thread"], "仍在旧会话。")
     if confirm:
