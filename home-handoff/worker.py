@@ -113,7 +113,12 @@ def make_spec(meta, task, progress):
                        (f"{cmd} yield 'ctx_ID' --value '<小计>'" if meta["step"] == 1
                         else f"{cmd} test-finish 'ctx_ID' --value '<总数>'"))
     else:
-        instruction = f"""到 {home.LIMIT} 次尚未完成，立即冻结工作，确认不再有并发写入，执行
+        instruction = f"""主、子 Agent 同一规则，各自计数。以 check 的 handoffDue 为准。优先读取当前线程 logs_2.sqlite 的真实 X-Pirten-Handoff-Status。有效 ok 继续工作，进入准备期仍要整理进度。只有无有效响应头时才用本地阈值触发交接。
+本地兜底到 {home.LIMIT} 次尚未完成，或助手历史达到 {home.LIMIT} 轮或输入达到 {home.GPT_INPUT_LIMIT * home.LIMIT // 100} token，立即冻结工作。助手历史 {home.PREPARE} 轮或输入 {home.GPT_INPUT_LIMIT * home.PREPARE // 100} token 也进入准备期。长日志前后复查。准备期最多隔 3 次检查，达到本地交接线仍为 ok 时每次复查。
+GPT 网关上限 100 次、100 轮、250000 输入 token。调用含本次占位，助手轮数按请求历史计，输入取上次用量与本次估算的较大值。
+只认真实响应头 X-Pirten-Handoff-Status。任一达 85% 返回 warn，立即收口交接。任一达限返回 rotate_required，停止旧会话请求，直接用已保存断点换新。不可把示例当响应头。
+保留历史，不压缩或中途换模型。准备期整理项目根目录 HANDOFF.md，写清目标与验收、文件与改动、验证与真实结果、下一步与开场白、约束与排雷。共享或只读工作区仅通过回执交回内容，别覆盖他人文件。接手时先读已有交接和关键文件。
+确认不再有并发写入，执行
 {cmd} yield 'ctx_ID' --done '<已完成、证据、路径版本、排除项>' --next '<未完成和下一步>' --limits '<权限、禁令和仍在运行的工作>'
 较长记录可用 --note-file '<含 done、next、limits 三个字符串的 UTF-8 JSON 文件>' 代替三个参数。
 若整个任务已经完成，按 Orca 原要求报告最终结果，不做交接。"""
@@ -124,7 +129,7 @@ def make_spec(meta, task, progress):
 只做未完成部分。开始、每至多 10 次模型调用及结束前检查。{home.PREPARE} 次起整理进度，最多隔 3 次检查。
 {instruction}
 上述报告命令会直接发送一次本阶段的 worker_done。成功后立即停止，不再发信或继续做事。
-若回执未知，保留现场，不重发。
+自动续接单次失败即停止。若回执未知，保留现场，不重发。
 计数或身份无法核对、权限有疑问、任务取消或有写入进程未交代时，不得自动交接。只向协调者报告原因。
 不得自行换主聊、另派 worker、添加后台任务、泄露凭据或扩大权限。禁止使用 Computer Use。""" + TASK + task + PROGRESS + compact(progress)
 
@@ -203,10 +208,11 @@ def segment(dispatch):
                 workspace=ws, state=w["state"], outcome=info["projection"].get("outcome"))
 
 
-def segment_count(s, tid):
+def segment_count(s, tid, through_lines=None, through_us=None):
     d = s["dispatch"]
     markers = (START, s["meta"]["chain"], d["taskId"], d["id"])
-    return home.count_session(tid, Path(s["workspace"]["path"]).resolve(), worker_markers=markers)
+    return home.count_session(tid, Path(s["workspace"]["path"]).resolve(),
+                              worker_markers=markers, through_lines=through_lines, through_us=through_us)
 
 
 def worker_check(s):
@@ -225,10 +231,10 @@ def worker_check(s):
         require(handle == d["assigneeHandle"], "当前终端与派发不符。")
     if sid and d["assigneeHandle"].startswith("orca_session_id:"):
         require("orca_session_id:" + sid == d["assigneeHandle"], "当前会话与派发不符。")
-    n = segment_count(s, tid)
-    return dict(dispatch=d["id"], task=d["taskId"], thread=tid, step=meta["step"], calls=n,
-                stage=home.stage(n), workspace=s["workspace"]["id"], source=meta["source"],
-                progress=s["progress"], smoke=meta["smoke"])
+    limits = home.assess(segment_count(s, tid))
+    return dict(dispatch=d["id"], task=d["taskId"], thread=tid, step=meta["step"],
+                workspace=s["workspace"]["id"], source=meta["source"],
+                progress=s["progress"], smoke=meta["smoke"], **limits)
 
 
 def read_text(file):
@@ -250,17 +256,34 @@ def check_value(step, value):
             "实测计算结果不符。")
 
 
-def validate_report(s, report):
+def validate_report(s, report, observed=None):
     meta, d = s["meta"], s["dispatch"]
     require(report["dispatch"] == d["id"] and report["task"] == d["taskId"]
             and report["chain"] == meta["chain"] and report["step"] == meta["step"]
             and str(UUID(report["thread"])) == report["thread"] != meta["previous"]
             and type(report["calls"]) is int and report["calls"] >= 0, "回执与源任务不符。")
+    if observed is None:
+        # Recompute the decision at yield time. Later messages must not qualify a
+        # premature yield or invalidate an input estimate that already triggered it.
+        lines = report.get("observedLines")
+        require(lines is None or (type(lines) is int and lines > 0), "回执中的日志范围无效。")
+        cutoff = report.get("observedThroughUs")
+        require(cutoff is None or (lines is not None and type(cutoff) is int and cutoff > 0),
+                "回执中的响应时间无效。")
+        observed = home.assess(segment_count(s, report["thread"], through_lines=lines, through_us=cutoff))
+        if lines is not None:
+            require(observed["calls"] == report["calls"], "源会话交接时的调用计数不符。")
+        else:
+            # Existing receipts without a snapshot were issued under the calls-only policy.
+            require(observed["calls"] >= report["calls"] and
+                    (meta["smoke"] or report["calls"] >= home.LIMIT), "源会话计数无法核实。")
     if meta["smoke"]:
         require(report["kind"] == ("yield" if meta["step"] == 1 else "test-finish"), "实测阶段错误。")
         check_value(meta["step"], report["progress"]["value"])
     else:
-        require(report["kind"] == "yield" and report["calls"] >= home.LIMIT, f"尚未达到 {home.LIMIT} 次，或并非交接申请。")
+        require(report["kind"] == "yield" and observed["handoffDue"],
+                "网关返回 ok，未触发子任务交接。" if observed.get("gatewayStatus") == "ok" else
+                f"尚未达到 {home.LIMIT} 次且其他交接条件未触发，或并非交接申请。")
         check_progress(report["progress"])
 
 
@@ -275,7 +298,10 @@ def report(s, args):
                 dict(done=args.done, next=args.next, limits=args.limits))
     body = dict(kind=args.action, chain=meta["chain"], progress=note,
                 **{key: current[key] for key in ("dispatch", "task", "thread", "calls", "step")})
-    validate_report(s, body)
+    if "observedLines" in current:
+        body["observedLines"] = current["observedLines"]
+        body["observedThroughUs"] = current["observedThroughUs"]
+    validate_report(s, body, current)
     # Never impersonate a worker via --from. Orca authenticates this exact Dispatch.
     result = orca("send", "--type", "worker_done", "--outcome", "succeeded",
                   "--dispatch-id", current["dispatch"], "--task-id", current["task"],
@@ -317,8 +343,6 @@ def proof(s):
     body = json.loads(msg["body"][len(REPORT):])
     validate_report(s, body)
     require(msg["subject"] == (SUBJECT if body["kind"] == "yield" else FINISHED), "回执类型不符。")
-    observed = segment_count(s, body["thread"])
-    require(observed >= body["calls"], "源会话计数无法核实。")
     return item, body, msg["id"]
 
 

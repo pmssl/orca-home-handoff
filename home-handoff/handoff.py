@@ -1,17 +1,30 @@
 """Orca Codex Home handoff for the bot that owns this skill directory."""
 import argparse
+from contextlib import closing
 from datetime import datetime, timezone
 from functools import cache
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import sqlite3
 import subprocess
 import sys
 from uuid import UUID
 
 LIMIT = 80
 PREPARE = LIMIT - 10
+GPT_INPUT_LIMIT = 250_000
+GATEWAY_WARN = 85
+GATEWAY_LIMIT = 100
+PIRTEN_HEADER = "x-pirten-handoff-status"
+GATEWAY_STATES = (None, "ok", "warn", "rotate_required")
+HTTP_LOGGER = "codex_http_client::client"
+HTTP_HEADERS = re.compile(r'\bstatus=\d{3}\b[^{}\r\n]*?\bheaders=(?=\{)', re.I)
+# Match complete fields in the HTTP client's debug map. A name in a CORS
+# allowlist or an escaped string inside another header is not a field.
+HTTP_FIELD = re.compile(r'\s*"([^"\\]+)"\s*:\s*(?:"((?:[^"\\]|\\.)*)"|Sensitive)\s*([,}])')
 HOME = Path(__file__).resolve().parents[2]
 MARK = "<!-- orca-home-transfer-v1 "
 END = " -->"
@@ -85,42 +98,196 @@ def thread():
     return str(UUID(os.environ["CODEX_THREAD_ID"]))
 
 
-def count_log(path, tid, workspace=HOME, *, worker_markers=()):
+def response_status(record):
+    # Never search arbitrary log text, request headers, prompts or tool results.
+    headers = record.get("response_headers")
+    if isinstance(headers, dict):
+        for name, value in headers.items():
+            if name.lower() == PIRTEN_HEADER and isinstance(value, str):
+                status = value.strip().lower()
+                if status in GATEWAY_STATES:
+                    return status
+    return None
+
+
+def response_field(line):
+    """Return (is HTTP response, Pirten status). Never return the header map."""
+    if not isinstance(line, str):
+        return False, None
+    start = HTTP_HEADERS.search(line)
+    if not start:
+        return False, None
+    pos = start.end() + 1
+    status = None
+    while field := HTTP_FIELD.match(line, pos):
+        if field[1].lower() == PIRTEN_HEADER:
+            value = (field[2] or "").strip().lower()
+            if value not in GATEWAY_STATES:
+                return True, None
+            status = max(status, value, key=GATEWAY_STATES.index)
+        if field[3] == "}":
+            return True, status
+        pos = field.end()
+    return True, None
+
+
+def timestamp_us(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return int(stamp.timestamp() * 1_000_000) if stamp.tzinfo else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def http_status(root, tid, previous_usage, cutoff):
+    """Consult only this rollout's Codex home, thread and observed time range."""
+    if cutoff is None:
+        return None, "missing-time"
+    try:
+        path = root / "logs_2.sqlite"
+        if not path.is_file():
+            return None, "missing-db"
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+            db.execute("PRAGMA query_only=ON")
+            rows = db.execute("""
+                SELECT ts, ts_nanos, feedback_log_body
+                FROM logs
+                WHERE thread_id = ? AND target = ? AND ts <= ?
+                  AND instr(feedback_log_body, 'headers=') > 0
+                ORDER BY ts DESC, ts_nanos DESC, id DESC
+            """, (tid, HTTP_LOGGER, cutoff // 1_000_000))
+            best, fallback = None, "no-header"
+            latest = True
+            for seconds, nanos, text in rows:
+                at = seconds * 1_000_000 + nanos // 1000
+                if at > cutoff:
+                    continue
+                is_response, value = response_field(text)
+                if not is_response:
+                    continue
+                # Warnings remain actionable for this thread. An old ok must
+                # never suppress local fallback after a missing or stale header.
+                if value == "rotate_required":
+                    return value, None
+                if value == "warn":
+                    best = value
+                elif latest and value == "ok":
+                    if previous_usage is not None and at > previous_usage:
+                        best = value
+                    else:
+                        fallback = "stale-ok"
+                latest = False
+            return best, None if best else fallback
+    except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError):
+        return None, "db-unavailable"
+
+
+def pending_tokens(item):
+    """Approximate new request content after the last metered model response."""
+    if item.get("type") == "message" and item.get("role") in ("user", "developer", "system"):
+        data = item.get("content")
+    elif item.get("type") in ("function_call_output", "custom_tool_call_output"):
+        data = item.get("output")
+    else:
+        return 0
+    # Local planning estimate only. Do not persist text or assume tokenizer access.
+    text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+    return (len(text.encode("utf-8", errors="replace")) + 2) // 3
+
+
+def count_log(path, tid, workspace=HOME, *, worker_markers=(), details=False, through_lines=None):
     responses = set()
     matched = not worker_markers
+    turns = pending = 0
+    last_input = last_output = header = None
     with path.open(encoding="utf-8-sig") as f:
         first = json.loads(next(f))
         meta = first["payload"]
         require(first["type"] == "session_meta" and meta["id"] == tid
                 and Path(meta["cwd"]).resolve() == workspace, "会话身份或工作目录不匹配。")
+        previous_usage = None
+        latest_usage = timestamp_us(first.get("timestamp") or meta.get("timestamp"))
+        lines = 1
         for line in f:
-            if not matched and '"response_item"' in line and '"user"' in line:
-                entry = json.loads(line)
-                p = entry.get("payload", {})
-                if (entry.get("type") == "response_item" and p.get("type") == "message"
-                        and p.get("role") == "user"):
+            # A worker receipt covers only the prefix visible when it was sent.
+            if lines == through_lines:
+                break
+            lines += 1
+            if '"response_item"' not in line and '"token_usage_record"' not in line:
+                continue
+            entry = json.loads(line)
+            p = entry.get("payload") or {}
+            if entry.get("type") == "response_item":
+                if p.get("thread_id", tid) != tid:
+                    continue
+                if not matched and p.get("type") == "message" and p.get("role") == "user":
                     prompt = "\n".join(c.get("text", "") for c in p.get("content", []) if isinstance(c, dict))
                     if all(marker in prompt for marker in worker_markers):
                         matched = True
-            if '"token_usage_record"' not in line:
+                if p.get("type") == "message" and p.get("role") == "assistant":
+                    turns += 1
+                if details and last_input is not None:
+                    pending += pending_tokens(p)
                 continue
-            entry = json.loads(line)
-            p = entry["payload"]
             if entry["type"] == "token_usage_record" and p.get("thread_id") == tid:
                 require(p.get("response_id"), "本会话存在缺失响应标识的计数记录。")
+                if p["response_id"] in responses:
+                    continue
                 responses.add(p["response_id"])
+                if details:
+                    previous_usage, latest_usage = latest_usage, timestamp_us(entry.get("timestamp"))
+                    # Only the most recent record may provide ok. Do not forget alerts.
+                    if header == "ok":
+                        header = None
+                    header = max(header, response_status(p), key=GATEWAY_STATES.index)
+                usage = p.get("usage") or {}
+                value = usage.get("input_tokens")
+                if type(value) is int and value >= 0:
+                    last_input, pending = value, 0
+                    value = usage.get("output_tokens")
+                    last_output = value if type(value) is int and value >= 0 else 0
+    require(through_lines is None or lines == through_lines, "源会话日志短于交接记录。")
     require(matched, "当前 Codex 会话没有本次派发、任务及续接链的共同凭据。")
-    return len(responses)
+    if not details:
+        return len(responses)
+    estimate = None if last_input is None else last_input + last_output + pending
+    return dict(calls=len(responses), observedLines=lines, assistantTurns=turns, lastInputTokens=last_input,
+                previousUsageUs=previous_usage, latestUsageUs=latest_usage,
+                estimatedInputTokens=estimate, gatewayStatus=header)
 
 
-def count_session(tid, workspace, *, worker_markers=()):
+def count_session(tid, workspace, *, worker_markers=(), through_lines=None, through_us=None):
     roots = {Path.home()/".codex"}
     if os.getenv("CODEX_HOME"):
         roots.add(Path(os.environ["CODEX_HOME"]))
-    logs = {p.resolve() for root in roots
+    logs = {p.resolve(): root.resolve() for root in roots
             for p in (root/"sessions").glob(f"*/*/*/rollout-*-{tid}.jsonl")}
     require(len(logs) == 1, "当前会话日志缺失或不唯一，不能确定计数。")
-    return count_log(logs.pop(), tid, workspace, worker_markers=worker_markers)
+    path, root = logs.popitem()
+    values = count_log(path, tid, workspace, worker_markers=worker_markers,
+                       details=True, through_lines=through_lines)
+    previous = values.pop("previousUsageUs")
+    latest = values.pop("latestUsageUs")
+    now = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+    # Older worker receipts have only a JSONL prefix. Never use today's HTTP
+    # records to decide whether a legacy receipt qualified at the time.
+    if through_lines is not None and through_us is None:
+        return values
+    cutoff = now if through_us is None else through_us
+    require(type(cutoff) is int and 0 < cutoff <= now and
+            (through_us is None or latest is None or cutoff >= latest), "回执的响应时间范围无效。")
+    status, fallback = http_status(root, tid, previous if latest else None, cutoff)
+    embedded = values["gatewayStatus"]
+    if embedded and GATEWAY_STATES.index(embedded) > GATEWAY_STATES.index(status):
+        status, source = embedded, "response_headers"
+    else:
+        source = "logs_2.sqlite" if status else "local"
+    values.update(observedThroughUs=cutoff, gatewayStatus=status, decisionSource=source)
+    if not status:
+        values["fallbackReason"] = fallback
+    return values
 
 
 def count():
@@ -130,6 +297,42 @@ def count():
 def stage(n):
     return ("normal" if n < PREPARE else "prepare" if n < LIMIT else "handoff" if n < LIMIT+5
             else "switch-now" if n < LIMIT+10 else "recovery-only")
+
+
+def assess(reading):
+    """One GPT policy for Home and workers. Keep predictions separate from receipts."""
+    # A legacy call count carries no information about history or headers.
+    values = dict(calls=reading) if type(reading) is int else dict(reading)
+    calls = values["calls"]
+    turns = values.get("assistantTurns")
+    inputs = [values.get(k) for k in ("lastInputTokens", "estimatedInputTokens")]
+    tokens = max((v for v in inputs if v is not None), default=None)
+    status = values.get("gatewayStatus")
+    pressure = dict(calls=calls, assistantTurns=turns or 0,
+                    inputTokens=(tokens or 0) * 100 // GPT_INPUT_LIMIT)
+    reason = max(pressure, key=pressure.get)
+    level = pressure[reason]
+    # The next request reserves one slot. Never add it to the observed count.
+    projected = max(level, calls + 1)
+    local_phase = stage(level)
+    if status == "rotate_required":
+        phase = "rotate-required"
+    elif status == "warn":
+        phase = "switch-now"
+    elif status == "ok":
+        # Local pressure can prompt preparation, never override a current ok.
+        phase = "prepare" if level >= PREPARE else "normal"
+    elif projected >= GATEWAY_LIMIT:
+        phase = "rotate-required"
+    elif projected >= GATEWAY_WARN:
+        phase = stage(max(level, GATEWAY_WARN))
+    else:
+        phase = local_phase
+    if status in ("warn", "rotate_required"):
+        reason = PIRTEN_HEADER
+    due = phase not in ("normal", "prepare")
+    return dict(values, nextRequestCalls=calls + 1, inputTokens=tokens, stage=phase, localStage=local_phase,
+                handoffDue=due, handoffReason=reason if due else None)
 
 
 def show(number):
@@ -375,8 +578,11 @@ def finish(item):
 def transfer(item, test=False):
     rows = chats()
     source = owner(rows)
-    n = count()
-    require(test or n >= LIMIT, f"尚未达到 {LIMIT} 次，保持原主聊。")
+    limits = assess(count())
+    n = limits["calls"]
+    require(test or limits["handoffDue"],
+            "网关返回 ok，保持原主聊。" if limits.get("gatewayStatus") == "ok" else
+            f"尚未达到 {LIMIT} 次，其他交接条件也未触发，保持原主聊。")
     for other, record in transfers():
         if record["source"] == source:
             raise ValueError("本主聊已发起过交接，请核对原事项，禁止再次新建。")
@@ -388,7 +594,7 @@ def transfer(item, test=False):
         require(item["chat"]["id"] == source and item["chat"]["kind"] == "home", "事项来源不符。")
     require(item.get("description") and item.get("doneMeans"), "请先写好交接内容和验收条件。")
     require(item["status"] == "in_progress", "事项已不在进行中。")
-    info = dict(source=source, thread=thread(), calls=n, previous=fingerprint(rows),
+    info = dict(source=source, thread=thread(), calls=n, limits=limits, previous=fingerprint(rows),
                 test=test, item=item["uid"], intent=INTENT, bot=item["owner"]["botId"],
                 beforeVersion=item["version"], run=bound_run())
     prepare_task(item, info)
@@ -465,8 +671,7 @@ def main():
     require(args.resume_version is None or args.action == "take", "只有 take 可用 --resume-version。")
     if args.action == "check":
         current = owner(chats())
-        n = count()
-        return dict(home=current, session=thread(), calls=n, stage=stage(n), threshold=LIMIT, prepare=PREPARE)
+        return dict(home=current, session=thread(), threshold=LIMIT, prepare=PREPARE, **assess(count()))
     if args.action == "pending":
         return pending()
     require(args.number, "请指定交接事项编号。")
